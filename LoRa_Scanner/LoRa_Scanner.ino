@@ -1,6 +1,10 @@
 #include <SPI.h>
 #include <Wire.h>
+#if defined(WIFI_LoRa_32_V3)
+#include <RadioLib.h>
+#else
 #include <LoRa.h>
+#endif
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <esp_sleep.h>
@@ -11,29 +15,41 @@
 #define SCREEN_WIDTH  128
 #define SCREEN_HEIGHT 64
 
-#define VEXT_CTRL_PIN 21   // 控制屏幕及电池分压电路供电 (LOW 为激活)
-#define OLED_SDA      4
-#define OLED_SCL      15
-#define OLED_RST      16
-#define VBAT_ADC_PIN  37   // Heltec V2 板载电池采样引脚 (ADC1_CH1)
+#if defined(WIFI_LoRa_32_V3)
+// Heltec WiFi LoRa 32 V3.2 (ESP32-S3 + SX1262).
+constexpr char BOARD_NAME[] = "Heltec WiFi LoRa 32 V3.2";
+constexpr uint8_t VEXT_CTRL_PIN = 36;
+constexpr uint8_t OLED_SDA = 17;
+constexpr uint8_t OLED_SCL = 18;
+constexpr uint8_t OLED_RST = 21;
+constexpr uint8_t VBAT_ADC_PIN = 1;
+constexpr uint8_t VBAT_CTRL_PIN = 37;
+constexpr adc1_channel_t VBAT_ADC_CHANNEL = ADC1_CHANNEL_0;
+constexpr adc_atten_t VBAT_ADC_ATTEN = ADC_ATTEN_DB_2_5;
+constexpr float DEFAULT_VBAT_CAL_FACTOR = 4.90f * 1.045f;
+SX1262 radio = new Module(8, 14, 12, 13); // NSS, DIO1, RESET, BUSY
+#else
+constexpr char BOARD_NAME[] = "Heltec WiFi LoRa 32 V2";
+constexpr uint8_t VEXT_CTRL_PIN = 21;
+constexpr uint8_t OLED_SDA = 4;
+constexpr uint8_t OLED_SCL = 15;
+constexpr uint8_t OLED_RST = 16;
+constexpr uint8_t VBAT_ADC_PIN = 37;
+constexpr adc1_channel_t VBAT_ADC_CHANNEL = ADC1_CHANNEL_1;
+constexpr adc_atten_t VBAT_ADC_ATTEN = ADC_ATTEN_DB_11;
+constexpr float DEFAULT_VBAT_CAL_FACTOR = 4.90f;
+#endif
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST);
 Preferences prefs;         // NVS 存储对象
 esp_adc_cal_characteristics_t adc_chars;
-
-#define SCK_PIN   5
-#define MISO_PIN  19
-#define MOSI_PIN  27
-#define SS_PIN    18
-#define RST_PIN   14
-#define DIO0_PIN  26
 
 #define PRG_BUTTON_PIN 0
 
 #define FW_VERSION "v4-presets"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
-float vbatCalFactor = 4.90f; // 默认分压校准系数
+float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
 
 // ================= 定时与休眠配置 =================
 const unsigned long AUTO_POWER_OFF_MS = 10 * 60 * 1000UL; // 10分钟无操作自动关机
@@ -211,10 +227,58 @@ void updateSpanFreqs();
 void saveCalibFactor(float factor);
 void loadCalibFactor();
 
+bool beginRadio() {
+#if defined(WIFI_LoRa_32_V3)
+  SPI.begin(9, 11, 10, 8);
+  // SX1262 uses DIO3 to power the 1.8 V TCXO and DIO2 for the RF switch.
+  int16_t status = radio.begin(currentFreq, 125.0f, 9, 5,
+                               RADIOLIB_SX126X_SYNC_WORD_PRIVATE, 10, 8, 1.8f);
+  if (status == RADIOLIB_ERR_NONE) status = radio.setDio2AsRfSwitch(true);
+  if (status != RADIOLIB_ERR_NONE) Serial.printf("[ERR] SX1262: %d\n", status);
+  return status == RADIOLIB_ERR_NONE;
+#else
+  SPI.begin(5, 19, 27, 18);
+  LoRa.setPins(18, 14, 26);
+  return LoRa.begin(currentFreq * 1E6);
+#endif
+}
+
+float radioRssi() {
+#if defined(WIFI_LoRa_32_V3)
+  return radio.getRSSI(false);
+#else
+  return LoRa.rssi();
+#endif
+}
+
+bool readRadioPacket(String& incoming) {
+#if defined(WIFI_LoRa_32_V3)
+  if (!digitalRead(14) || !(radio.getIrqFlags() & RADIOLIB_SX126X_IRQ_RX_DONE)) return false;
+
+  uint8_t payload[255];
+  size_t length = radio.getPacketLength();
+  int16_t status = radio.readData(payload, length);
+  if (status == RADIOLIB_ERR_NONE && length > 0) {
+    for (size_t i = 0; i < length; i++) incoming += static_cast<char>(payload[i]);
+    lastPacketRssi = lroundf(radio.getRSSI());
+    lastPacketSnr = radio.getSNR();
+  }
+  radio.startReceive();
+  return status == RADIOLIB_ERR_NONE && length > 0;
+#else
+  if (!LoRa.parsePacket()) return false;
+
+  while (LoRa.available()) incoming += static_cast<char>(LoRa.read());
+  lastPacketRssi = LoRa.packetRssi();
+  lastPacketSnr = LoRa.packetSnr();
+  return true;
+#endif
+}
+
 void setup() {
   Serial.begin(115200);
   delay(100);
-  Serial.println("\n--- Heltec WiFi LoRa 32 V2 (Auto Calib) ---");
+  Serial.println(BOARD_NAME);
   Serial.println("FW " FW_VERSION);
 
   pinMode(PRG_BUTTON_PIN, INPUT_PULLUP);
@@ -251,8 +315,8 @@ void setup() {
 
   // 配置 ESP32 ADC1 & 工厂 eFuse 校准
   adc1_config_width(ADC_WIDTH_BIT_12);
-  adc1_config_channel_atten(ADC1_CHANNEL_1, ADC_ATTEN_DB_11);
-  esp_adc_cal_characterize(ADC_UNIT_1, ADC_ATTEN_DB_11, ADC_WIDTH_BIT_12, 1100, &adc_chars);
+  adc1_config_channel_atten(VBAT_ADC_CHANNEL, VBAT_ADC_ATTEN);
+  esp_adc_cal_characterize(ADC_UNIT_1, VBAT_ADC_ATTEN, ADC_WIDTH_BIT_12, 1100, &adc_chars);
   pinMode(VBAT_ADC_PIN, INPUT);
 
   // 读取 Flash 保存的校准参数
@@ -260,12 +324,9 @@ void setup() {
   batteryTick(true);   // 初始化电池读数
   loadSettings();      // 读取上次保存的模式和参数
 
-  SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
-  LoRa.setPins(SS_PIN, RST_PIN, DIO0_PIN);
-
   updateSpanFreqs();
 
-  if (!LoRa.begin(currentFreq * 1E6)) {
+  if (!beginRadio()) {
     Serial.println("[ERR] LoRa Chip Init Failed!");
     display.clearDisplay();
     display.setCursor(20, 25);
@@ -279,7 +340,6 @@ void setup() {
   } else {
     applyLoRaConfig();          // 恢复上次的 LoRa 接收参数
   }
-  LoRa.receive();
   for (int i = 0; i < RSSI_HIST_LEN; i++) rssiHistory[i] = -120.0;
   memset(waterfallBuf, 0, sizeof(waterfallBuf));
 
@@ -289,7 +349,7 @@ void setup() {
 // 加载 Flash 存储的参数
 void loadCalibFactor() {
   prefs.begin("bat_cal", true); // 只读模式
-  vbatCalFactor = prefs.getFloat("factor", 4.90f);
+  vbatCalFactor = prefs.getFloat("factor", DEFAULT_VBAT_CAL_FACTOR);
   prefs.end();
   Serial.printf("[NVS] Loaded Calibration Factor: %.4f\n", vbatCalFactor);
 }
@@ -312,9 +372,14 @@ void updateSpanFreqs() {
 // 根据步进自动选择扫描带宽，避免漏扫/串扰
 void applySpectrumBandwidth() {
   float k = spanOptions[spanIdx].stepkHz;
-  long bw = (k >= 250) ? 250E3 : (k >= 125) ? 125E3 : 41.7E3;
-  LoRa.setSignalBandwidth(bw);
+#if defined(WIFI_LoRa_32_V3)
+  radio.standby();
+  radio.setFrequency(specCenterFreq);
+  radio.setBandwidth(k >= 250 ? 250.0f : k >= 125 ? 125.0f : 41.7f);
+#else
+  LoRa.setSignalBandwidth(k >= 250 ? 250E3 : k >= 125 ? 125E3 : 41.7E3);
   LoRa.receive();
+#endif
   specInit = false;
 }
 
@@ -517,17 +582,11 @@ void loop() {
       sampleRSSI();
     }
 
-    int packetSize = LoRa.parsePacket();
-    if (packetSize) {
-      String incoming = "";
-      while (LoRa.available()) incoming += (char)LoRa.read();
-
+    String incoming;
+    if (readRadioPacket(incoming)) {
       isLocked = true;
       int aprsMsgIdx = incoming.indexOf("::");
       decodedPayload = (aprsMsgIdx != -1) ? incoming.substring(aprsMsgIdx + 2) : incoming;
-
-      lastPacketRssi = LoRa.packetRssi();
-      lastPacketSnr = LoRa.packetSnr();
     }
 
     drawMainDisplay();
@@ -536,8 +595,14 @@ void loop() {
 
 // 读取 ADC 引脚毫伏值：32 次采样，排序后去掉最高/最低各 6 个取平均
 uint32_t readRawPinMillivolts() {
+#if defined(WIFI_LoRa_32_V3)
+  digitalWrite(VBAT_CTRL_PIN, LOW);
+  pinMode(VBAT_CTRL_PIN, OUTPUT);
+  delay(5);
+#else
   digitalWrite(VEXT_CTRL_PIN, LOW);
   delayMicroseconds(3000);
+#endif
   analogRead(VBAT_ADC_PIN); // 丢弃首帧
 
   uint16_t s[32];
@@ -545,6 +610,9 @@ uint32_t readRawPinMillivolts() {
     s[i] = analogRead(VBAT_ADC_PIN);
     delayMicroseconds(100);
   }
+#if defined(WIFI_LoRa_32_V3)
+  pinMode(VBAT_CTRL_PIN, INPUT);
+#endif
   for (int i = 1; i < 32; i++) {          // 插入排序
     uint16_t k = s[i];
     int j = i - 1;
@@ -664,10 +732,18 @@ void runSpectrumScan() {
 
   for (int i = 0; i < SPEC_CHANNELS; i++) {
     float freq = specStartFreq + (i + 0.5f) * step;   // 取通道中心
+#if defined(WIFI_LoRa_32_V3)
+    if (radio.standby() != RADIOLIB_ERR_NONE ||
+        radio.setFrequency(freq, true) != RADIOLIB_ERR_NONE ||
+        radio.startReceive() != RADIOLIB_ERR_NONE) {
+      return;
+    }
+#else
     LoRa.setFrequency(freq * 1E6);
     LoRa.receive();
+#endif
     delayMicroseconds(2500);                          // 留足 RSSI 稳定时间
-    raw[i] = LoRa.rssi();
+    raw[i] = radioRssi();
   }
 
   // 1) 每通道时间平滑，抑制毛刺
@@ -816,15 +892,24 @@ void drawSpectrumDisplay() {
 
 void applyLoRaConfig() {
   liveRssiInit = false;   // 切换频率/参数后重新计算实时信号强度
+#if defined(WIFI_LoRa_32_V3)
+  radio.standby();
+  radio.setFrequency(currentFreq);
+  radio.setBandwidth(signalBandwidth / 1000.0f);
+  radio.setSpreadingFactor(COMBO_LIST[comboIdx].sf);
+  radio.setCodingRate(COMBO_LIST[comboIdx].cr);
+  radio.startReceive();
+#else
   LoRa.setFrequency(currentFreq * 1E6);
   LoRa.setSignalBandwidth(signalBandwidth);
   LoRa.setSpreadingFactor(COMBO_LIST[comboIdx].sf);
   LoRa.setCodingRate4(COMBO_LIST[comboIdx].cr);
   LoRa.receive();
+#endif
 }
 
 void sampleRSSI() {
-  float rawRssi = LoRa.rssi();
+  float rawRssi = radioRssi();
   if (!liveRssiInit) {
     liveRssi = rawRssi;
     liveRssiInit = true;
@@ -917,7 +1002,13 @@ void powerOff() {
   display.clearDisplay();
   display.display();
 
+#if defined(WIFI_LoRa_32_V3)
+  radio.sleep();
+  display.ssd1306_command(SSD1306_DISPLAYOFF);
+  pinMode(VEXT_CTRL_PIN, INPUT);
+#else
   digitalWrite(VEXT_CTRL_PIN, HIGH);
+#endif
   esp_deep_sleep_start();
 }
 

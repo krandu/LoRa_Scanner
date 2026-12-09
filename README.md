@@ -1,6 +1,6 @@
-# LoRa & Spectrum Analyzer — Heltec WiFi LoRa 32 V2
+# LoRa & Spectrum Analyzer — Heltec WiFi LoRa 32 V2 / V3.2
 
-基于 **Heltec WiFi LoRa 32 V2** 的双模式无线电分析工具，集成了 **全频段频谱/瀑布图分析** 与 **LoRa/Meshtastic 数据包分析解码** 两个核心功能。
+基于 **Heltec WiFi LoRa 32 V2 / V3.2** 的双模式无线电分析工具，集成了 **全频段频谱/瀑布图分析** 与 **LoRa/Meshtastic 数据包分析解码** 两个核心功能。
 
 ---
 
@@ -18,14 +18,20 @@
 
 ---
 
+## 在线烧录
+
+GitHub Actions 为 V2 和 V3.2 分别编译固件。使用桌面 Chrome 或 Edge 打开[在线烧录页](https://krandu.github.io/LoRa_Scanner/)，按开发板丝印选择版本。两种板的芯片和引导程序地址不同。默认扫频和接收预设为 433 MHz 硬件版本配置。
+
 ## 硬件与引脚映射
 
-| 组件 | 说明 |
-|---|---|
-| **主控开发板** | Heltec WiFi LoRa 32 **V2** (ESP32-D0WDQ6 + SX1278/1276) |
-| **显示屏** | 板载 0.96 寸 SSD1306 OLED (`SDA:4`, `SCL:15`, `RST:16`, `VEXT:21`) |
-| **LoRa 芯片** | SX1276/SX1278 (`SCK:5`, `MISO:19`, `MOSI:27`, `SS:18`, `RST:14`, `DIO0:26`) |
-| **操作按键** | 板载 PRG 按键 (`GPIO 0`)，无需额外连接按键 |
+| 组件 | V2 | V3.2 |
+|---|---|---|
+| 主控 / LoRa | ESP32 + SX1278 / SX1276 | ESP32-S3 + SX1262 |
+| SSD1306 OLED | SDA 4、SCL 15、RST 16、VEXT 21 | SDA 17、SCL 18、RST 21、VEXT 36 |
+| LoRa SPI | SCK 5、MISO 19、MOSI 27、NSS 18 | SCK 9、MISO 11、MOSI 10、NSS 8 |
+| LoRa 控制 | RST 14、DIO0 26 | RST 12、BUSY 13、DIO1 14 |
+| 电池采样 | ADC 37 | ADC 1、采样开关 37 |
+| PRG 按键 | GPIO 0 | GPIO 0 |
 
 ---
 
@@ -36,10 +42,11 @@
 ```text
 https://resource.heltec.cn/download/package_heltec_esp32_index.json
 ```
-开发板选择：`Heltec WiFi LoRa 32(V2)`
+开发板选择与硬件对应的 `Heltec WiFi LoRa 32(V2)` 或 `Heltec WiFi LoRa 32(V3)`（V3.2 使用 V3 板型）。CI 使用 Espressif ESP32 Core 2.0.17。
 
 ### 2. 依赖库 (Library Manager)
-- `LoRa` (by Sandeep Mistry) $\ge$ 0.8.0
+- V3.2：`RadioLib` 7.2.1
+- V2：`LoRa` (by Sandeep Mistry) $\ge$ 0.8.0
 - `Adafruit GFX Library` $\ge$ 1.11.0
 - `Adafruit SSD1306` $\ge$ 2.5.0
 

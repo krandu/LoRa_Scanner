@@ -2,7 +2,7 @@ name: Arduino Build
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ "main", "master", "codex/**" ]
     paths:
       - "**.ino"
       - "**.h"
@@ -25,14 +25,13 @@ concurrency:
 
 env:
   SKETCH: LoRa_Scanner/LoRa_Scanner.ino
-  FQBN: esp32:esp32:heltec_wifi_lora_32_V2
   # esp_adc_cal.h 在 core 3.x 中已被移除，保持和原来一致，固定 2.0.17
   ESP32_CORE: "2.0.17"
   ESP32_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
 
 jobs:
   build:
-    name: Compile — Heltec WiFi LoRa 32 V2
+    name: Compile — Heltec V2 and V3.2
     runs-on: ubuntu-latest
 
     steps:
@@ -63,119 +62,88 @@ jobs:
           arduino-cli core update-index --additional-urls "$ESP32_INDEX"
           arduino-cli core install "esp32:esp32@${ESP32_CORE}" --additional-urls "$ESP32_INDEX"
           arduino-cli lib install "LoRa"
+          arduino-cli lib install "RadioLib@7.2.1"
           arduino-cli lib install "Adafruit GFX Library"
           arduino-cli lib install "Adafruit SSD1306"
 
-      # ── 6. 编译项目 ──────────────────────────────────────────
-      - name: Compile sketch
+      - name: Compile and package both boards
         run: |
-          # 覆盖默认分区表（仅当仓库里有 spiffs/partitions.csv 时，与原流程一致）
-          PART_DIR=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32/" -type d -name "partitions" | head -1)
-          if [ -d "$PART_DIR" ] && [ -f "spiffs/partitions.csv" ]; then
-            echo "Copying custom partitions.csv to $PART_DIR/default.csv"
-            cp spiffs/partitions.csv "$PART_DIR/default.csv"
-          fi
-
-          arduino-cli compile \
-            --fqbn "$FQBN" \
-            --warnings none \
-            --export-binaries \
-            --output-dir build/ \
-            "$SKETCH"
-
-      # ── 7. 定位各分区文件 ────────────────────────────────────
-      - name: Locate firmware parts
-        run: |
-          BOOT=$(find build/ -name "*.bootloader.bin" | head -1)
-          if [ -z "$BOOT" ]; then
-            BOOT=$(find "$HOME/.arduino15/packages/esp32/hardware/esp32/${ESP32_CORE}/tools/sdk/esp32/bin/" -name "bootloader_*.bin" | head -1)
-          fi
-          PART=$(find build/ -name "*.partitions.bin" -o -name "partitions.bin" | head -1)
-          BAPP=$(find "$HOME/.arduino15/" -name "boot_app0.bin" | head -1)
-          APP=$(find build/ -name "*.ino.bin" ! -name "*bootloader*" ! -name "*partitions*" | head -1)
-
-          echo "Found bootloader : $BOOT"
-          echo "Found partitions : $PART"
-          echo "Found boot_app0  : $BAPP"
-          echo "Found app        : $APP"
-
-          if [ -z "$BOOT" ] || [ -z "$PART" ] || [ -z "$BAPP" ] || [ -z "$APP" ]; then
-            echo "Error: Could not locate all required bin files."
-            exit 1
-          fi
-
-          {
-            echo "BOOT=$BOOT"
-            echo "PART=$PART"
-            echo "BAPP=$BAPP"
-            echo "APP=$APP"
-          } >> "$GITHUB_ENV"
-
-      # ── 8. 兼容旧流程：合并固件（flash tool 写入 0x0）────────────
-      # 注意：合并固件覆盖 0x0 起的整段区域，会清掉 NVS（电池校准、保存的设置）。
-      # 日常刷机建议用在线刷机页面（分段写入，不碰 NVS）。
-      - name: Merge firmware (merged-firmware.bin)
-        run: |
-          esptool --chip esp32 \
-            merge-bin \
-            --output build/merged-firmware.bin \
-            --flash-mode dio \
-            --flash-freq 80m \
-            --flash-size 8MB \
-            0x1000   "$BOOT" \
-            0x8000   "$PART" \
-            0xe000   "$BAPP" \
-            0x10000  "$APP"
-          ls -lh build/merged-firmware.bin
-
-      # ── 9. 生成在线刷机页面 ──────────────────────────────────
-      - name: Prepare web flasher
-        run: |
-          mkdir -p site
-          cp "$BOOT" site/bootloader.bin
-          cp "$PART" site/partitions.bin
-          cp "$BAPP" site/boot_app0.bin
-          cp "$APP"  site/app.bin
-          cp docs/index.html site/index.html
-
           VERSION="$(date -u +%Y%m%d-%H%M)-${GITHUB_SHA::7}"
-          cat > site/manifest.json <<MANIFEST
+          BOOT_APP="$HOME/.arduino15/packages/esp32/hardware/esp32/$ESP32_CORE/tools/partitions/boot_app0.bin"
+          mkdir -p site
+          cp docs/index.html site/index.html
+          printf '%s\n' "$VERSION" > site/version.txt
+
+          build_board() {
+            local fqbn="$1" chip="$2" family="$3" boot_offset="$4"
+            local model="$5" build_dir="$6" site_dir="$7"
+            local prefix="$build_dir/LoRa_Scanner.ino"
+
+            arduino-cli compile --fqbn "$fqbn" --warnings none \
+              --export-binaries --output-dir "$build_dir" "$SKETCH"
+
+            esptool --chip "$chip" image-info "$prefix.bootloader.bin"
+            esptool --chip "$chip" image-info "$prefix.bin"
+            esptool --chip "$chip" merge-bin \
+              --output "$build_dir/merged-firmware.bin" \
+              --flash-mode dio --flash-freq 80m --flash-size 8MB \
+              "$boot_offset" "$prefix.bootloader.bin" \
+              0x8000 "$prefix.partitions.bin" \
+              0xe000 "$BOOT_APP" \
+              0x10000 "$prefix.bin"
+
+            mkdir -p "$site_dir"
+            cp "$prefix.bootloader.bin" "$site_dir/bootloader.bin"
+            cp "$prefix.partitions.bin" "$site_dir/partitions.bin"
+            cp "$BOOT_APP" "$site_dir/boot_app0.bin"
+            cp "$prefix.bin" "$site_dir/app.bin"
+            cat > "$site_dir/manifest.json" <<MANIFEST
           {
-            "name": "Heltec LoRa Spectrum",
+            "name": "Heltec LoRa Spectrum — ${model}",
             "version": "${VERSION}",
             "new_install_prompt_erase": false,
             "builds": [
               {
-                "chipFamily": "ESP32",
+                "chipFamily": "${family}",
                 "parts": [
-                  { "path": "bootloader.bin", "offset": 4096 },
+                  { "path": "bootloader.bin", "offset": $((boot_offset)) },
                   { "path": "partitions.bin", "offset": 32768 },
-                  { "path": "boot_app0.bin",  "offset": 57344 },
-                  { "path": "app.bin",        "offset": 65536 }
+                  { "path": "boot_app0.bin", "offset": 57344 },
+                  { "path": "app.bin", "offset": 65536 }
                 ]
               }
             ]
           }
           MANIFEST
-          echo "$VERSION" > site/version.txt
-          cat site/manifest.json
+          }
 
-      # ── 10. 上传产物（保留旧的 merged-firmware.bin）─────────────
-      - name: Upload firmware artifacts
+          build_board esp32:esp32:heltec_wifi_lora_32_V2 esp32 ESP32 \
+            0x1000 V2 build/v2 site
+          build_board esp32:esp32:heltec_wifi_lora_32_V3 esp32s3 ESP32-S3 \
+            0x0 V3.2 build/v3.2 site/v3.2
+
+      - name: Upload V2 firmware artifacts
         uses: actions/upload-artifact@v4
         with:
           name: LoRa_Scanner-firmware
-          path: |
-            build/merged-firmware.bin
-            build/*.bin
+          path: build/v2/*.bin
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload V3.2 firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LoRa_Scanner-firmware-v3.2
+          path: build/v3.2/*.bin
+          if-no-files-found: error
           retention-days: 30
 
       - name: Setup Pages
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
@@ -183,7 +151,7 @@ jobs:
   deploy:
     name: Publish web flasher
     needs: build
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
     runs-on: ubuntu-latest
     environment:
       name: github-pages
