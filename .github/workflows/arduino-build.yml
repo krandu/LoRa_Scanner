@@ -225,3 +225,49 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+      - name: Verify published flasher
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import time
+          from urllib.error import URLError
+          from urllib.request import urlopen
+
+          sha = os.environ["GITHUB_SHA"]
+          base = os.environ["PAGE_URL"].rstrip("/") + "/"
+
+          def fetch(path):
+              with urlopen(f"{base}{path}?commit={sha}", timeout=15) as response:
+                  return response.read()
+
+          for attempt in range(12):
+              try:
+                  version = fetch("version.txt").decode().strip()
+                  assert version.endswith("-" + sha[:7]), version
+                  page = fetch("").decode()
+                  for route, family, chip in [("", "ESP32", 0), ("v3.2/", "ESP32-S3", 9)]:
+                      manifest_path = route + "manifest.json"
+                      assert f'manifest="{manifest_path}"' in page, manifest_path
+                      manifest = json.loads(fetch(manifest_path))
+                      assert manifest["version"] == version, manifest_path
+                      build, = manifest["builds"]
+                      assert build["chipFamily"] == family, manifest_path
+                      assert len(build["parts"]) == 4, manifest_path
+                      for part in build["parts"]:
+                          path = part["path"]
+                          segment = fetch(route + path)
+                          assert segment, path
+                          if path in ("bootloader.bin", "app.bin"):
+                              assert segment[0] == 0xE9, path
+                              assert int.from_bytes(segment[12:14], "little") == chip, path
+                  print(f"Published flasher {version} verified for V2 and V3.2")
+                  break
+              except (URLError, TimeoutError, ValueError, AssertionError) as error:
+                  if attempt == 11:
+                      raise
+                  print(f"Waiting for Pages ({attempt + 1}/12): {error}", flush=True)
+                  time.sleep(10)
+          PYTHON
