@@ -122,6 +122,72 @@ jobs:
           build_board esp32:esp32:heltec_wifi_lora_32_V3 esp32s3 ESP32-S3 \
             0x0 V3.2 build/v3.2 site/v3.2
 
+      - name: Verify web flasher layouts
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          import json
+          import struct
+          from pathlib import Path
+
+          page = Path("site/index.html").read_text()
+          version = Path("site/version.txt").read_text().strip()
+          for variant, family, chip_id, boot_offset, route in [
+              ("v2", "ESP32", 0, 0x1000, "manifest.json"),
+              ("v3.2", "ESP32-S3", 9, 0x0, "v3.2/manifest.json"),
+          ]:
+              assert f'manifest="{route}"' in page, route
+              manifest_path = Path("site") / route
+              manifest = json.loads(manifest_path.read_text())
+              assert manifest["version"] == version
+              assert manifest["new_install_prompt_erase"] is False
+              build, = manifest["builds"]
+              assert build["chipFamily"] == family
+              parts = {part["path"]: part["offset"] for part in build["parts"]}
+              assert parts == {
+                  "bootloader.bin": boot_offset,
+                  "partitions.bin": 0x8000,
+                  "boot_app0.bin": 0xE000,
+                  "app.bin": 0x10000,
+              }
+
+              merged = (Path("build") / variant / "merged-firmware.bin").read_bytes()
+              for filename, offset in parts.items():
+                  segment = (manifest_path.parent / filename).read_bytes()
+                  assert segment, filename
+                  if filename in ("bootloader.bin", "app.bin"):
+                      assert segment[0] == 0xE9, filename
+                      assert int.from_bytes(segment[12:14], "little") == chip_id, filename
+                  if filename != "bootloader.bin":
+                      assert merged[offset:offset + len(segment)] == segment, filename
+                  else:
+                      # esptool may change the bootloader's flash-parameter bytes.
+                      assert merged[offset] == 0xE9, family
+                      assert merged[offset + 12:offset + 14] == segment[12:14], family
+
+              table = (manifest_path.parent / "partitions.bin").read_bytes()
+              entries = {}
+              for pos in range(0, len(table), 32):
+                  row = table[pos:pos + 32]
+                  if row[:2] == bytes.fromhex("ebeb"):
+                      assert hashlib.md5(table[:pos]).digest() == row[16:], family
+                      break
+                  assert row[:2] == bytes.fromhex("aa50"), family
+                  _, _, offset, size, label, _ = struct.unpack("<BBII16sI", row[2:])
+                  entries[label.split(bytes(1), 1)[0].decode()] = (offset, size)
+              else:
+                  raise AssertionError(f"{family}: missing partition table checksum")
+
+              nvs_start, nvs_size = entries["nvs"]
+              for filename, offset in parts.items():
+                  size = (manifest_path.parent / filename).stat().st_size
+                  assert offset + size <= nvs_start or offset >= nvs_start + nvs_size, filename
+              app_start, app_size = entries["app0"]
+              assert parts["app.bin"] == app_start
+              assert (manifest_path.parent / "app.bin").stat().st_size <= app_size
+              print(f"{variant}: {family} images, flash offsets, and NVS bounds verified")
+          PYTHON
+
       - name: Upload V2 firmware artifacts
         uses: actions/upload-artifact@v4
         with:
