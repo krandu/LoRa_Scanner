@@ -26,7 +26,9 @@ constexpr uint8_t VBAT_ADC_PIN = 1;
 constexpr uint8_t VBAT_CTRL_PIN = 37;
 constexpr adc1_channel_t VBAT_ADC_CHANNEL = ADC1_CHANNEL_0;
 constexpr adc_atten_t VBAT_ADC_ATTEN = ADC_ATTEN_DB_2_5;
-constexpr float DEFAULT_VBAT_CAL_FACTOR = 4.90f * 1.045f;
+// Heltec's V3.2 example converts the GPIO1 voltage with a 4.90 divider ratio.
+constexpr float DEFAULT_VBAT_CAL_FACTOR = 4.90f;
+constexpr char VBAT_CAL_KEY[] = "factor_v3_adc";
 SX1262 radio = new Module(8, 14, 12, 13); // NSS, DIO1, RESET, BUSY
 #else
 constexpr char BOARD_NAME[] = "Heltec WiFi LoRa 32 V2";
@@ -38,6 +40,7 @@ constexpr uint8_t VBAT_ADC_PIN = 37;
 constexpr adc1_channel_t VBAT_ADC_CHANNEL = ADC1_CHANNEL_1;
 constexpr adc_atten_t VBAT_ADC_ATTEN = ADC_ATTEN_DB_11;
 constexpr float DEFAULT_VBAT_CAL_FACTOR = 4.90f;
+constexpr char VBAT_CAL_KEY[] = "factor";
 #endif
 
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST);
@@ -318,6 +321,9 @@ void setup() {
   adc1_config_channel_atten(VBAT_ADC_CHANNEL, VBAT_ADC_ATTEN);
   esp_adc_cal_characterize(ADC_UNIT_1, VBAT_ADC_ATTEN, ADC_WIDTH_BIT_12, 1100, &adc_chars);
   pinMode(VBAT_ADC_PIN, INPUT);
+#if defined(WIFI_LoRa_32_V3)
+  analogSetPinAttenuation(VBAT_ADC_PIN, ADC_2_5db);
+#endif
 
   // 读取 Flash 保存的校准参数
   loadCalibFactor();
@@ -349,7 +355,7 @@ void setup() {
 // 加载 Flash 存储的参数
 void loadCalibFactor() {
   prefs.begin("bat_cal", true); // 只读模式
-  vbatCalFactor = prefs.getFloat("factor", DEFAULT_VBAT_CAL_FACTOR);
+  vbatCalFactor = prefs.getFloat(VBAT_CAL_KEY, DEFAULT_VBAT_CAL_FACTOR);
   prefs.end();
   Serial.printf("[NVS] Loaded Calibration Factor: %.4f\n", vbatCalFactor);
 }
@@ -357,7 +363,7 @@ void loadCalibFactor() {
 // 保存参数到 Flash
 void saveCalibFactor(float factor) {
   prefs.begin("bat_cal", false); // 读写模式
-  prefs.putFloat("factor", factor);
+  prefs.putFloat(VBAT_CAL_KEY, factor);
   prefs.end();
   vbatCalFactor = factor;
   Serial.printf("[NVS] Saved New Calibration Factor: %.4f\n", vbatCalFactor);
@@ -593,16 +599,8 @@ void loop() {
   }
 }
 
-// 读取 ADC 引脚毫伏值：32 次采样，排序后去掉最高/最低各 6 个取平均
-uint32_t readRawPinMillivolts() {
-#if defined(WIFI_LoRa_32_V3)
-  digitalWrite(VBAT_CTRL_PIN, LOW);
-  pinMode(VBAT_CTRL_PIN, OUTPUT);
-  delay(5);
-#else
-  digitalWrite(VEXT_CTRL_PIN, LOW);
-  delayMicroseconds(3000);
-#endif
+// 32 次采样，去掉最高和最低的各 6 个样本。
+uint32_t sampleBatteryAdcMillivolts() {
   analogRead(VBAT_ADC_PIN); // 丢弃首帧
 
   uint16_t s[32];
@@ -610,9 +608,6 @@ uint32_t readRawPinMillivolts() {
     s[i] = analogRead(VBAT_ADC_PIN);
     delayMicroseconds(100);
   }
-#if defined(WIFI_LoRa_32_V3)
-  pinMode(VBAT_CTRL_PIN, INPUT);
-#endif
   for (int i = 1; i < 32; i++) {          // 插入排序
     uint16_t k = s[i];
     int j = i - 1;
@@ -622,6 +617,27 @@ uint32_t readRawPinMillivolts() {
   uint32_t sum = 0;
   for (int i = 6; i < 26; i++) sum += s[i];
   return esp_adc_cal_raw_to_voltage(sum / 20, &adc_chars);
+}
+
+uint32_t readRawPinMillivolts() {
+#if defined(WIFI_LoRa_32_V3)
+  // GPIO37 enables the divider high on V3.2 and low on early V3 boards.
+  // Sample both levels: the enabled divider supplies the higher ADC voltage.
+  digitalWrite(VBAT_CTRL_PIN, HIGH);
+  pinMode(VBAT_CTRL_PIN, OUTPUT);
+  delay(5);
+  uint32_t highMillivolts = sampleBatteryAdcMillivolts();
+
+  digitalWrite(VBAT_CTRL_PIN, LOW);
+  delay(5);
+  uint32_t lowMillivolts = sampleBatteryAdcMillivolts();
+  pinMode(VBAT_CTRL_PIN, INPUT);
+  return max(highMillivolts, lowMillivolts);
+#else
+  digitalWrite(VEXT_CTRL_PIN, LOW);
+  delayMicroseconds(3000);
+  return sampleBatteryAdcMillivolts();
+#endif
 }
 
 // 定时采样 + 慢速滤波

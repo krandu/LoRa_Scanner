@@ -59,8 +59,10 @@ OLED 显示 RSSI 柱状图、电量、中心频率、跨度和步进。固件以
 | SSD1306 OLED（128 × 64） | SDA 4、SCL 15、RST 16、VEXT 21 | SDA 17、SCL 18、RST 21、VEXT 36 |
 | LoRa SPI | SCK 5、MISO 19、MOSI 27、NSS 18 | SCK 9、MISO 11、MOSI 10、NSS 8 |
 | LoRa 控制 | RST 14、DIO0 26 | RST 12、BUSY 13、DIO1 14 |
-| 电池采样 | ADC 37 | ADC 1、采样开关 37 |
+| 电池采样 | GPIO37，默认换算倍率 4.90 | GPIO1，默认换算倍率 4.90，GPIO37 控制分压 |
 | PRG 按键 | GPIO 0 | GPIO 0 |
+
+V3 系列电池采样兼容两种分压控制电路。早期 V3 的 GPIO37 低电平启用，V3.2 高电平启用。固件分别采样两种状态，采用分压启用时的较高读数。旧版 V3 系列固件保存的电池校准系数基于旧采样设置，升级后会从默认倍率重新开始。需要微调时，可在 `Calib Battery` 中用万用表校准。
 
 ## 构建与发布
 
