@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-view"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-align"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -964,9 +964,18 @@ void drawSpectrumDisplay() {
   const int centerX = wfInnerX + SPEC_CHANNELS / 2 * colWidth;
   display.drawFastHLine(centerX - 1, WATERFALL_Y + WATERFALL_H, 2, SSD1306_WHITE);
 
+  const SpectrumSpanOption& span = spanOptions[spanIdx];
+  char spanText[8];
+  char stepText[8];
+  snprintf(spanText, sizeof(spanText), "S%.0fM", span.spanMHz);
+  snprintf(stepText, sizeof(stepText), "K%.0fk", span.stepkHz);
+
   display.setCursor(0, 56);
-  display.printf("C%.2f S%.0fM K%.0fk", specCenterFreq,
-                 spanOptions[spanIdx].spanMHz, spanOptions[spanIdx].stepkHz);
+  display.printf("C%.2f", specCenterFreq);
+  display.setCursor((SCREEN_WIDTH - strlen(spanText) * 6) / 2, 56);
+  display.print(spanText);
+  display.setCursor(SCREEN_WIDTH - strlen(stepText) * 6, 56);
+  display.print(stepText);
 
   display.display();
 }
