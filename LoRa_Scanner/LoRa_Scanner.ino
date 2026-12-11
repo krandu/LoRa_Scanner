@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-adapt"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-50k"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -67,11 +67,13 @@ SystemMode currentMode = MODE_SPECTRUM;
 struct SpectrumSpanOption {
   float spanMHz;
   float stepkHz;
+  float rxBandwidthKHz;
+  unsigned int settleUs;
 };
-SpectrumSpanOption spanOptions[] = {
-  {10.0, 250.0}, // 全景扫描
-  {5.0,  125.0}, // 中等细化
-  {2.0,  50.0}   // 高精窄带细化
+const SpectrumSpanOption spanOptions[] = {
+  {10.0f, 250.0f, 250.0f, 2500},
+  { 5.0f, 125.0f, 125.0f, 2500},
+  { 2.0f,  50.0f,  62.5f, 5000} // Overlap adjacent receive passbands.
 };
 const int SPAN_COUNT = sizeof(spanOptions) / sizeof(spanOptions[0]);
 int spanIdx = 0;
@@ -391,15 +393,15 @@ void updateSpanFreqs() {
   specEndFreq   = specCenterFreq + halfSpan;
 }
 
-// 根据步进自动选择扫描带宽，避免漏扫/串扰
+// 应用当前扫频档的接收带宽。
 void applySpectrumBandwidth() {
-  float k = spanOptions[spanIdx].stepkHz;
+  const float rxBandwidthKHz = spanOptions[spanIdx].rxBandwidthKHz;
 #if defined(WIFI_LoRa_32_V3)
   radio.standby();
   radio.setFrequency(specCenterFreq);
-  radio.setBandwidth(k >= 250 ? 250.0f : k >= 125 ? 125.0f : 41.7f);
+  radio.setBandwidth(rxBandwidthKHz);
 #else
-  LoRa.setSignalBandwidth(k >= 250 ? 250E3 : k >= 125 ? 125E3 : 41.7E3);
+  LoRa.setSignalBandwidth(lroundf(rxBandwidthKHz * 1000.0f));
   LoRa.receive();
 #endif
   specInit = false;
@@ -769,11 +771,12 @@ void logWaterfallFrame(const float* raw, float median, float waterfallFloor,
   unsigned counts[3] = {};
   for (int i = 0; i < SPEC_CHANNELS; i++) counts[waterfallBuf[0][i]]++;
 
-  Serial.printf("[WF] ms=%lu scan_ms=%lu start_mhz=%.3f end_mhz=%.3f step_khz=%.0f "
+  Serial.printf("[WF] ms=%lu scan_ms=%lu start_mhz=%.3f end_mhz=%.3f step_khz=%.0f rx_bw_khz=%.1f settle_us=%u "
                 "median_dbm=%.1f floor_dbm=%.1f wf_floor_dbm=%.1f wf_median=%u "
                 "peak_dbm=%.1f peak_mhz=%.3f "
                 "off=%u dotted=%u solid=%u\n",
                 now, scanMs, specStartFreq, specEndFreq, spanOptions[spanIdx].stepkHz,
+                spanOptions[spanIdx].rxBandwidthKHz, spanOptions[spanIdx].settleUs,
                 median, smoothedNoiseFloor, waterfallFloor, static_cast<unsigned>(useFrameMedian),
                 maxFoundRssi, rawPeakFreq,
                 counts[0], counts[1], counts[2]);
@@ -811,7 +814,7 @@ void runSpectrumScan() {
     LoRa.setFrequency(freq * 1E6);
     LoRa.receive();
 #endif
-    delayMicroseconds(2500);                          // 留足 RSSI 稳定时间
+    delayMicroseconds(spanOptions[spanIdx].settleUs); // 等待 RSSI 稳定
     raw[i] = radioRssi();
   }
 
