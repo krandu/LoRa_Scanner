@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-diag"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-adapt"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -758,7 +758,8 @@ void drawMenuDisplay() {
 }
 
 // Log the same samples and levels used for the newest waterfall row.
-void logWaterfallFrame(const float* raw, float median, bool firstFrame, unsigned long scanMs) {
+void logWaterfallFrame(const float* raw, float median, float waterfallFloor,
+                       bool useFrameMedian, bool firstFrame, unsigned long scanMs) {
   constexpr unsigned long LOG_INTERVAL_MS = 500;
   static unsigned long lastLogMs = 0;
   const unsigned long now = millis();
@@ -769,10 +770,12 @@ void logWaterfallFrame(const float* raw, float median, bool firstFrame, unsigned
   for (int i = 0; i < SPEC_CHANNELS; i++) counts[waterfallBuf[0][i]]++;
 
   Serial.printf("[WF] ms=%lu scan_ms=%lu start_mhz=%.3f end_mhz=%.3f step_khz=%.0f "
-                "median_dbm=%.1f floor_dbm=%.1f peak_dbm=%.1f peak_mhz=%.3f "
+                "median_dbm=%.1f floor_dbm=%.1f wf_floor_dbm=%.1f wf_median=%u "
+                "peak_dbm=%.1f peak_mhz=%.3f "
                 "off=%u dotted=%u solid=%u\n",
                 now, scanMs, specStartFreq, specEndFreq, spanOptions[spanIdx].stepkHz,
-                median, smoothedNoiseFloor, maxFoundRssi, rawPeakFreq,
+                median, smoothedNoiseFloor, waterfallFloor, static_cast<unsigned>(useFrameMedian),
+                maxFoundRssi, rawPeakFreq,
                 counts[0], counts[1], counts[2]);
   Serial.print("[WF] raw_dbm=");
   for (int i = 0; i < SPEC_CHANNELS; i++) {
@@ -862,19 +865,23 @@ void runSpectrumScan() {
     displayedPeakValid = false;   // 信号消失后 1.5s 清除
   }
 
-  // 4) 瀑布图：以底噪为基准，而不是以最低点为基准
+  // The lower middle value must clear the threshold for a strict majority to be raised.
+  const bool useFrameMedian = tmp[(SPEC_CHANNELS - 1) / 2] - smoothedNoiseFloor > WF_THRESH_LOW;
+  const float waterfallFloor = useFrameMedian ? median : smoothedNoiseFloor;
+
+  // 4) 按本帧选定的基线绘制瀑布图
   int wfLines = WATERFALL_H - 2;
   for (int y = wfLines - 1; y > 0; y--)
     for (int x = 0; x < SPEC_CHANNELS; x++)
       waterfallBuf[y][x] = waterfallBuf[y - 1][x];
 
   for (int x = 0; x < SPEC_CHANNELS; x++) {
-    float delta = specRssi[x] - smoothedNoiseFloor;
+    float delta = specRssi[x] - waterfallFloor;
     if (delta > WF_THRESH_HIGH)     waterfallBuf[0][x] = 2;
     else if (delta > WF_THRESH_LOW) waterfallBuf[0][x] = 1;
     else                            waterfallBuf[0][x] = 0;
   }
-  logWaterfallFrame(raw, median, firstFrame, millis() - scanStartMs);
+  logWaterfallFrame(raw, median, waterfallFloor, useFrameMedian, firstFrame, millis() - scanStartMs);
 }
 
 void drawSpectrumDisplay() {
