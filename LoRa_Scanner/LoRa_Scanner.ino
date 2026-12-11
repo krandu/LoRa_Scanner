@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-50k"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-pan"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -68,12 +68,13 @@ struct SpectrumSpanOption {
   float spanMHz;
   float stepkHz;
   float rxBandwidthKHz;
+  float centerStepMHz;
   unsigned int settleUs;
 };
 const SpectrumSpanOption spanOptions[] = {
-  {10.0f, 250.0f, 250.0f, 2500},
-  { 5.0f, 125.0f, 125.0f, 2500},
-  { 2.0f,  50.0f,  62.5f, 5000} // Overlap adjacent receive passbands.
+  {10.0f, 250.0f, 250.0f, 1.00f, 2500},
+  { 5.0f, 125.0f, 125.0f, 0.50f, 2500},
+  { 2.0f,  50.0f,  62.5f, 0.25f, 5000} // Overlap adjacent receive passbands.
 };
 const int SPAN_COUNT = sizeof(spanOptions) / sizeof(spanOptions[0]);
 int spanIdx = 0;
@@ -365,7 +366,6 @@ void setup() {
     applyLoRaConfig();          // 恢复上次的 LoRa 接收参数
   }
   for (int i = 0; i < RSSI_HIST_LEN; i++) rssiHistory[i] = -120.0;
-  memset(waterfallBuf, 0, sizeof(waterfallBuf));
 
   lastActivityMs = millis();
 }
@@ -391,6 +391,11 @@ void updateSpanFreqs() {
   float halfSpan = spanOptions[spanIdx].spanMHz / 2.0;
   specStartFreq = specCenterFreq - halfSpan;
   specEndFreq   = specCenterFreq + halfSpan;
+
+  // Old rows and peak hold refer to a different frequency grid.
+  memset(waterfallBuf, 0, sizeof(waterfallBuf));
+  specInit = false;
+  displayedPeakValid = false;
 }
 
 // 应用当前扫频档的接收带宽。
@@ -566,10 +571,9 @@ void loop() {
   // 7. 频谱扫描模式
   else if (currentMode == MODE_SPECTRUM) {
     if (evt == SINGLE_CLICK) {
-      specCenterFreq += 1.0;
+      specCenterFreq += spanOptions[spanIdx].centerStepMHz;
       if (specCenterFreq > 439.0) specCenterFreq = 431.0;
       updateSpanFreqs();
-      specInit = false;
       markSettingsDirty();
     } else if (evt == LONG_PRESS) {
       spanIdx = (spanIdx + 1) % SPAN_COUNT;
@@ -956,7 +960,7 @@ void drawSpectrumDisplay() {
   }
 
   display.setCursor(0, 56);
-  display.printf("C:%.1fM", specCenterFreq);
+  display.printf("C:%.2fM", specCenterFreq);
 
   display.setCursor(56, 56);
   display.printf("S:%.0fM", spanOptions[spanIdx].spanMHz);
@@ -1165,7 +1169,7 @@ void saveSettings() {
   prefs.putUChar("fidx", (uint8_t)freqIdx);
   prefs.end();
   settingsDirty = false;
-  Serial.printf("[NVS] Settings saved: mode=%d span=%d cen=%.1f freq=%.3f combo=%d\n",
+  Serial.printf("[NVS] Settings saved: mode=%d span=%d cen=%.2f freq=%.3f combo=%d\n",
                 (int)currentMode, spanIdx, specCenterFreq, currentFreq, comboIdx);
 }
 
@@ -1210,7 +1214,7 @@ void loadSettings() {
   comboIdx     = (combo < COMBO_COUNT) ? combo : 0;
   freqIdx      = (fidx < presetCount) ? fidx : 0;
 
-  Serial.printf("[NVS] Settings loaded: mode=%d span=%d cen=%.1f freq=%.3f combo=%d presets=%d\n",
+  Serial.printf("[NVS] Settings loaded: mode=%d span=%d cen=%.2f freq=%.3f combo=%d presets=%d\n",
                 (int)currentMode, spanIdx, specCenterFreq, currentFreq, comboIdx, presetCount);
 }
 
