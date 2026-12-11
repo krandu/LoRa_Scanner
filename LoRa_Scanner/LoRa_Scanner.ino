@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-contrast"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-5m"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -109,6 +109,8 @@ const float WF_THRESH_HIGH = 15.0;  // 高出底噪 15dB 画实点
 const float NARROW_WF_THRESH_LOW = 3.0f;
 const float NARROW_WF_THRESH_HIGH = 6.0f;
 const float NARROW_PLOT_MIN_RANGE_DB = 12.0f;
+const float MEDIUM_PLOT_MIN_RANGE_DB = 8.0f;
+const float MEDIUM_IMMEDIATE_PEAK_DB = 10.0f;
 const float PEAK_MIN_SNR   = 8.0;   // 峰值有效门限
 
 // 峰值防抖相关变量
@@ -781,12 +783,12 @@ void logWaterfallFrame(const float* raw, float median,
 
   Serial.printf("[WF] ms=%lu scan_ms=%lu start_mhz=%.3f end_mhz=%.3f step_khz=%.0f rx_bw_khz=%.1f settle_us=%u "
                 "median_dbm=%.1f floor_dbm=%.1f wf_floor_dbm=%.1f wf_median=%u "
-                "peak_dbm=%.1f peak_mhz=%.3f "
+                "peak_dbm=%.1f peak_mhz=%.3f shown_peak_mhz=%.3f "
                 "off=%u dotted=%u solid=%u\n",
                 now, scanMs, specStartFreq, specEndFreq, spanOptions[spanIdx].stepkHz,
                 spanOptions[spanIdx].rxBandwidthKHz, spanOptions[spanIdx].settleUs,
                 median, smoothedNoiseFloor, waterfallFloor, static_cast<unsigned>(useFrameMedian),
-                maxFoundRssi, rawPeakFreq,
+                maxFoundRssi, rawPeakFreq, displayedPeakValid ? displayedPeakFreq : 0.0f,
                 counts[0], counts[1], counts[2]);
   Serial.print("[WF] raw_dbm=");
   for (int i = 0; i < SPEC_CHANNELS; i++) {
@@ -858,6 +860,7 @@ void runSpectrumScan() {
   const bool useFrameMedian = tmp[(SPEC_CHANNELS - 1) / 2] - smoothedNoiseFloor > WF_THRESH_LOW;
   waterfallFloor = useFrameMedian ? median : smoothedNoiseFloor;
   const bool narrowSpan = spanIdx != 0;
+  const bool mediumSpan = spanIdx == 1;
 
   // 3) 窄跨度以瀑布图基线判定有效峰值。
   maxFoundRssi = -160.0;
@@ -867,15 +870,46 @@ void runSpectrumScan() {
       rawPeakFreq = specStartFreq + (i + 0.5f) * step;
     }
   }
+  // 4) 按本帧选定的基线绘制瀑布图
+  int wfLines = WATERFALL_H - 2;
+  for (int y = wfLines - 1; y > 0; y--)
+    for (int x = 0; x < SPEC_CHANNELS; x++)
+      waterfallBuf[y][x] = waterfallBuf[y - 1][x];
+
+  static float previousExcess[SPEC_CHANNELS] = {};
+  int confirmedChannel = -1;
+  float confirmedExcess = NARROW_WF_THRESH_LOW;
+  for (int x = 0; x < SPEC_CHANNELS; x++) {
+    const float delta = specRssi[x] - waterfallFloor;
+    bool solid = narrowSpan ? delta >= NARROW_WF_THRESH_HIGH : delta > WF_THRESH_HIGH;
+    const float dottedThreshold = narrowSpan ? NARROW_WF_THRESH_LOW : WF_THRESH_LOW;
+    if (mediumSpan) {
+      // Compare each row against its own floor and rank a sustained peak by the
+      // weaker of its two readings. Strong bursts can still show immediately.
+      const float prior = firstFrame ? 0.0f : previousExcess[x];
+      const float sustained = delta >= MEDIUM_IMMEDIATE_PEAK_DB ? delta : min(delta, prior);
+      solid = sustained > NARROW_WF_THRESH_LOW;
+      if (sustained > confirmedExcess) {
+        confirmedExcess = sustained;
+        confirmedChannel = x;
+      }
+      previousExcess[x] = delta;
+    }
+    waterfallBuf[0][x] = solid ? 2 : delta > dottedThreshold ? 1 : 0;
+  }
+
   const float peakFloor = narrowSpan ? waterfallFloor : smoothedNoiseFloor;
   const float peakThreshold = narrowSpan ? NARROW_WF_THRESH_HIGH : PEAK_MIN_SNR;
-  peakValid = maxFoundRssi - peakFloor >= peakThreshold;
+  peakValid = mediumSpan ? confirmedChannel >= 0 : maxFoundRssi - peakFloor >= peakThreshold;
+  const float candidateRssi = mediumSpan && peakValid ? specRssi[confirmedChannel] : maxFoundRssi;
+  const float candidateFreq = mediumSpan && peakValid
+      ? specStartFreq + (confirmedChannel + 0.5f) * step : rawPeakFreq;
 
   if (peakValid) {
-    if (!displayedPeakValid || maxFoundRssi > displayedPeakRssi + 3.0f ||
+    if (!displayedPeakValid || candidateRssi > displayedPeakRssi + 3.0f ||
         millis() - lastPeakUpdateMs > 1500) {
-      displayedPeakFreq = rawPeakFreq;
-      displayedPeakRssi = maxFoundRssi;
+      displayedPeakFreq = candidateFreq;
+      displayedPeakRssi = candidateRssi;
       displayedPeakValid = true;
       lastPeakUpdateMs = millis();
     }
@@ -883,18 +917,6 @@ void runSpectrumScan() {
     displayedPeakValid = false;   // 信号消失后 1.5s 清除
   }
 
-  // 4) 按本帧选定的基线绘制瀑布图
-  int wfLines = WATERFALL_H - 2;
-  for (int y = wfLines - 1; y > 0; y--)
-    for (int x = 0; x < SPEC_CHANNELS; x++)
-      waterfallBuf[y][x] = waterfallBuf[y - 1][x];
-
-  for (int x = 0; x < SPEC_CHANNELS; x++) {
-    float delta = specRssi[x] - waterfallFloor;
-    const bool solid = narrowSpan ? delta >= NARROW_WF_THRESH_HIGH : delta > WF_THRESH_HIGH;
-    const float dottedThreshold = narrowSpan ? NARROW_WF_THRESH_LOW : WF_THRESH_LOW;
-    waterfallBuf[0][x] = solid ? 2 : delta > dottedThreshold ? 1 : 0;
-  }
   logWaterfallFrame(raw, median, useFrameMedian, firstFrame, millis() - scanStartMs);
 }
 
@@ -931,7 +953,8 @@ void drawSpectrumDisplay() {
   if (lowRef > -45.0f) lowRef = -45.0f;   // 防止范围过小
 
   const bool narrowSpan = spanIdx != 0;
-  const float narrowPlotRange = max(NARROW_PLOT_MIN_RANGE_DB, maxFoundRssi - waterfallFloor);
+  const float minimumRange = spanIdx == 1 ? MEDIUM_PLOT_MIN_RANGE_DB : NARROW_PLOT_MIN_RANGE_DB;
+  const float narrowPlotRange = max(minimumRange, maxFoundRssi - waterfallFloor);
 
   for (int i = 0; i < SPEC_CHANNELS; i++) {
     int lineH;
