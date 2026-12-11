@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-align"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-contrast"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -106,6 +106,9 @@ bool  displayedPeakValid = false;
 
 const float WF_THRESH_LOW  = 6.0;   // 高出底噪 6dB 画灰点
 const float WF_THRESH_HIGH = 15.0;  // 高出底噪 15dB 画实点
+const float NARROW_WF_THRESH_LOW = 3.0f;
+const float NARROW_WF_THRESH_HIGH = 6.0f;
+const float NARROW_PLOT_MIN_RANGE_DB = 12.0f;
 const float PEAK_MIN_SNR   = 8.0;   // 峰值有效门限
 
 // 峰值防抖相关变量
@@ -118,6 +121,7 @@ unsigned long lastPeakUpdateMs = 0;
 // 底噪平滑与保持变量
 float smoothedNoiseFloor = -100.0;
 float displayedNoiseFloor = -100.0;
+float waterfallFloor = -100.0f;
 unsigned long lastNoiseUpdateMs = 0;
 const unsigned long NOISE_HOLD_TIME_MS = 1500;
 
@@ -764,7 +768,7 @@ void drawMenuDisplay() {
 }
 
 // Log the same samples and levels used for the newest waterfall row.
-void logWaterfallFrame(const float* raw, float median, float waterfallFloor,
+void logWaterfallFrame(const float* raw, float median,
                        bool useFrameMedian, bool firstFrame, unsigned long scanMs) {
   constexpr unsigned long LOG_INTERVAL_MS = 500;
   static unsigned long lastLogMs = 0;
@@ -850,7 +854,12 @@ void runSpectrumScan() {
     lastNoiseUpdateMs = millis();
   }
 
-  // 3) 峰值：必须高出底噪 PEAK_MIN_SNR 才有效
+  // A strict majority must rise by more than 6 dB to switch to the frame median.
+  const bool useFrameMedian = tmp[(SPEC_CHANNELS - 1) / 2] - smoothedNoiseFloor > WF_THRESH_LOW;
+  waterfallFloor = useFrameMedian ? median : smoothedNoiseFloor;
+  const bool narrowSpan = spanIdx != 0;
+
+  // 3) 窄跨度以瀑布图基线判定有效峰值。
   maxFoundRssi = -160.0;
   for (int i = 0; i < SPEC_CHANNELS; i++) {
     if (specRssi[i] > maxFoundRssi) {
@@ -858,7 +867,9 @@ void runSpectrumScan() {
       rawPeakFreq = specStartFreq + (i + 0.5f) * step;
     }
   }
-  peakValid = (maxFoundRssi - smoothedNoiseFloor) >= PEAK_MIN_SNR;
+  const float peakFloor = narrowSpan ? waterfallFloor : smoothedNoiseFloor;
+  const float peakThreshold = narrowSpan ? NARROW_WF_THRESH_HIGH : PEAK_MIN_SNR;
+  peakValid = maxFoundRssi - peakFloor >= peakThreshold;
 
   if (peakValid) {
     if (!displayedPeakValid || maxFoundRssi > displayedPeakRssi + 3.0f ||
@@ -872,10 +883,6 @@ void runSpectrumScan() {
     displayedPeakValid = false;   // 信号消失后 1.5s 清除
   }
 
-  // The lower middle value must clear the threshold for a strict majority to be raised.
-  const bool useFrameMedian = tmp[(SPEC_CHANNELS - 1) / 2] - smoothedNoiseFloor > WF_THRESH_LOW;
-  const float waterfallFloor = useFrameMedian ? median : smoothedNoiseFloor;
-
   // 4) 按本帧选定的基线绘制瀑布图
   int wfLines = WATERFALL_H - 2;
   for (int y = wfLines - 1; y > 0; y--)
@@ -884,11 +891,11 @@ void runSpectrumScan() {
 
   for (int x = 0; x < SPEC_CHANNELS; x++) {
     float delta = specRssi[x] - waterfallFloor;
-    if (delta > WF_THRESH_HIGH)     waterfallBuf[0][x] = 2;
-    else if (delta > WF_THRESH_LOW) waterfallBuf[0][x] = 1;
-    else                            waterfallBuf[0][x] = 0;
+    const bool solid = narrowSpan ? delta >= NARROW_WF_THRESH_HIGH : delta > WF_THRESH_HIGH;
+    const float dottedThreshold = narrowSpan ? NARROW_WF_THRESH_LOW : WF_THRESH_LOW;
+    waterfallBuf[0][x] = solid ? 2 : delta > dottedThreshold ? 1 : 0;
   }
-  logWaterfallFrame(raw, median, waterfallFloor, useFrameMedian, firstFrame, millis() - scanStartMs);
+  logWaterfallFrame(raw, median, useFrameMedian, firstFrame, millis() - scanStartMs);
 }
 
 void drawSpectrumDisplay() {
@@ -923,8 +930,17 @@ void drawSpectrumDisplay() {
   float lowRef = displayedNoiseFloor - 6.0f;
   if (lowRef > -45.0f) lowRef = -45.0f;   // 防止范围过小
 
+  const bool narrowSpan = spanIdx != 0;
+  const float narrowPlotRange = max(NARROW_PLOT_MIN_RANGE_DB, maxFoundRssi - waterfallFloor);
+
   for (int i = 0; i < SPEC_CHANNELS; i++) {
-    int lineH = map((int)constrain(specRssi[i], lowRef, -30.0f), (int)lowRef, -30, 1, innerH);
+    int lineH;
+    if (narrowSpan) {
+      const float fraction = constrain((specRssi[i] - waterfallFloor) / narrowPlotRange, 0.0f, 1.0f);
+      lineH = lroundf(fraction * innerH);
+    } else {
+      lineH = map((int)constrain(specRssi[i], lowRef, -30.0f), (int)lowRef, -30, 1, innerH);
+    }
     int xPos = innerX + i * colWidth;
     if (lineH > 0) {
       display.fillRect(xPos, innerY + innerH - lineH, colWidth - 1, lineH, SSD1306_WHITE);
@@ -974,8 +990,13 @@ void drawSpectrumDisplay() {
   display.printf("C%.2f", specCenterFreq);
   display.setCursor((SCREEN_WIDTH - strlen(spanText) * 6) / 2, 56);
   display.print(spanText);
-  display.setCursor(SCREEN_WIDTH - strlen(stepText) * 6, 56);
-  display.print(stepText);
+  // The classic font's final 'k' inks four columns in its six-pixel cell.
+  // Draw at fixed coordinates so the last ink column can reach x=127 without wrap.
+  const int stepWidth = static_cast<int>(strlen(stepText)) * 6 - 2;
+  int stepX = SCREEN_WIDTH - stepWidth;
+  for (const char* digit = stepText; *digit; ++digit, stepX += 6) {
+    display.drawChar(stepX, 56, *digit, SSD1306_WHITE, SSD1306_BLACK, 1);
+  }
 
   display.display();
 }
