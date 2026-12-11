@@ -8,6 +8,7 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <esp_sleep.h>
+#include <driver/rtc_io.h>
 #include <esp_adc_cal.h>
 #include <Preferences.h>  // 使用 NVS 闪存存储校准系数
 
@@ -47,7 +48,7 @@ Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RST);
 Preferences prefs;         // NVS 存储对象
 esp_adc_cal_characteristics_t adc_chars;
 
-#define PRG_BUTTON_PIN 0
+constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
 #define FW_VERSION "v4-presets"   // 开机画面显示，用于确认刷入的是新固件
 
@@ -278,13 +279,26 @@ bool readRadioPacket(String& incoming) {
 #endif
 }
 
+// EXT0 is level-triggered. Wait for a stable release before arming sleep
+// and before handing the wake press back to the normal button handler.
+void waitForPrgRelease() {
+  unsigned long releaseStart = millis();
+  while (millis() - releaseStart < BTN_DEBOUNCE_MS) {
+    if (digitalRead(PRG_BUTTON_PIN) == LOW) releaseStart = millis();
+    delay(5);
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(100);
   Serial.println(BOARD_NAME);
   Serial.println("FW " FW_VERSION);
 
+  const bool wokeByPrg = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+  if (wokeByPrg) rtc_gpio_deinit(PRG_BUTTON_PIN);
   pinMode(PRG_BUTTON_PIN, INPUT_PULLUP);
+  if (wokeByPrg) waitForPrgRelease();
 
   // 按键独立任务：每 5ms 轮询，不受扫描/刷屏耗时影响
   btnQueue = xQueueCreate(8, sizeof(BtnEvent));
@@ -1007,6 +1021,13 @@ void drawMainDisplay() {
 }
 
 void powerOff() {
+  esp_err_t wakeError = esp_sleep_enable_ext0_wakeup(PRG_BUTTON_PIN, LOW);
+  if (wakeError != ESP_OK) {
+    Serial.printf("[ERR] PRG wakeup: %s\n", esp_err_to_name(wakeError));
+    lastActivityMs = millis();
+    return;
+  }
+
   if (settingsDirty) saveSettings();
   display.clearDisplay();
   display.setTextSize(1);
@@ -1025,6 +1046,9 @@ void powerOff() {
 #else
   digitalWrite(VEXT_CTRL_PIN, HIGH);
 #endif
+  waitForPrgRelease();
+  rtc_gpio_pulldown_dis(PRG_BUTTON_PIN);
+  rtc_gpio_pullup_en(PRG_BUTTON_PIN);
   esp_deep_sleep_start();
 }
 
