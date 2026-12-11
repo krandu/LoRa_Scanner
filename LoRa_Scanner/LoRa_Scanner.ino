@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-presets"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-diag"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -290,6 +290,8 @@ void waitForPrgRelease() {
 }
 
 void setup() {
+  // Buffer one diagnostic snapshot so UART output overlaps the next scan.
+  Serial.setTxBufferSize(1024);
   Serial.begin(115200);
   delay(100);
   Serial.println(BOARD_NAME);
@@ -755,8 +757,42 @@ void drawMenuDisplay() {
   display.display();
 }
 
+// Log the same samples and levels used for the newest waterfall row.
+void logWaterfallFrame(const float* raw, float median, bool firstFrame, unsigned long scanMs) {
+  constexpr unsigned long LOG_INTERVAL_MS = 500;
+  static unsigned long lastLogMs = 0;
+  const unsigned long now = millis();
+  if (!firstFrame && now - lastLogMs < LOG_INTERVAL_MS) return;
+  lastLogMs = now;
+
+  unsigned counts[3] = {};
+  for (int i = 0; i < SPEC_CHANNELS; i++) counts[waterfallBuf[0][i]]++;
+
+  Serial.printf("[WF] ms=%lu scan_ms=%lu start_mhz=%.3f end_mhz=%.3f step_khz=%.0f "
+                "median_dbm=%.1f floor_dbm=%.1f peak_dbm=%.1f peak_mhz=%.3f "
+                "off=%u dotted=%u solid=%u\n",
+                now, scanMs, specStartFreq, specEndFreq, spanOptions[spanIdx].stepkHz,
+                median, smoothedNoiseFloor, maxFoundRssi, rawPeakFreq,
+                counts[0], counts[1], counts[2]);
+  Serial.print("[WF] raw_dbm=");
+  for (int i = 0; i < SPEC_CHANNELS; i++) {
+    Serial.printf("%s%.1f", i == 0 ? "" : ",", raw[i]);
+  }
+  Serial.print("\n[WF] smooth_dbm=");
+  for (int i = 0; i < SPEC_CHANNELS; i++) {
+    Serial.printf("%s%.1f", i == 0 ? "" : ",", specRssi[i]);
+  }
+  Serial.print("\n[WF] levels=");
+  for (int i = 0; i < SPEC_CHANNELS; i++) {
+    Serial.write(static_cast<uint8_t>('0' + waterfallBuf[0][i]));
+  }
+  Serial.println();
+}
+
 // 频谱扫描逻辑
 void runSpectrumScan() {
+  const unsigned long scanStartMs = millis();
+  const bool firstFrame = !specInit;
   float step = (specEndFreq - specStartFreq) / SPEC_CHANNELS;
   float raw[SPEC_CHANNELS];
 
@@ -838,6 +874,7 @@ void runSpectrumScan() {
     else if (delta > WF_THRESH_LOW) waterfallBuf[0][x] = 1;
     else                            waterfallBuf[0][x] = 0;
   }
+  logWaterfallFrame(raw, median, firstFrame, millis() - scanStartMs);
 }
 
 void drawSpectrumDisplay() {
