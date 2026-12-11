@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-pan"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-view"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -88,12 +88,12 @@ float specEndFreq    = 440.0;
 #define SPEC_BOX_X       3
 #define SPEC_BOX_Y       11
 #define SPEC_BOX_W       122
-#define SPEC_BOX_H       18
+#define SPEC_BOX_H       13
 
 #define WATERFALL_X      3
-#define WATERFALL_Y      32
+#define WATERFALL_Y      25
 #define WATERFALL_W      122
-#define WATERFALL_H      20
+#define WATERFALL_H      30
 
 float specRssi[SPEC_CHANNELS];
 uint8_t waterfallBuf[WATERFALL_H - 2][SPEC_CHANNELS];
@@ -899,9 +899,9 @@ void drawSpectrumDisplay() {
   // 顶部峰值：频率 + 强度
   char topBuf[24];
   if (displayedPeakValid)
-    snprintf(topBuf, sizeof(topBuf), "P:%.2f %.0fdBm", displayedPeakFreq, displayedPeakRssi);
+    snprintf(topBuf, sizeof(topBuf), "P%.3f %.0fdBm", displayedPeakFreq, displayedPeakRssi);
   else
-    snprintf(topBuf, sizeof(topBuf), "P:--.--");
+    snprintf(topBuf, sizeof(topBuf), "NF %.0fdBm", displayedNoiseFloor);
   display.setCursor(0, 0);
   display.print(topBuf);
 
@@ -931,14 +931,15 @@ void drawSpectrumDisplay() {
     }
   }
 
-  char noiseBuf[12];
-  snprintf(noiseBuf, sizeof(noiseBuf), "NF:%.0f", displayedNoiseFloor);
-  int noiseTextW = strlen(noiseBuf) * 6;
-  int noiseBoxX = (SPEC_BOX_X + SPEC_BOX_W) - noiseTextW - 3;
-
-  display.fillRect(noiseBoxX - 1, SPEC_BOX_Y + 2, noiseTextW + 2, 9, SSD1306_BLACK);
-  display.setCursor(noiseBoxX, SPEC_BOX_Y + 3);
-  display.print(noiseBuf);
+  if (displayedPeakValid) {
+    // The held peak and the two graphs must use the same channel grid.
+    const float channelMHz = (specEndFreq - specStartFreq) / SPEC_CHANNELS;
+    const int channel = constrain(static_cast<int>((displayedPeakFreq - specStartFreq) / channelMHz),
+                                  0, SPEC_CHANNELS - 1);
+    const int markerX = innerX + channel * colWidth + colWidth / 2;
+    display.fillTriangle(markerX - 2, SPEC_BOX_Y - 3, markerX + 2, SPEC_BOX_Y - 3,
+                         markerX, SPEC_BOX_Y - 1, SSD1306_WHITE);
+  }
 
   display.drawRect(WATERFALL_X, WATERFALL_Y, WATERFALL_W, WATERFALL_H, SSD1306_WHITE);
   int wfInnerX = WATERFALL_X + 1;
@@ -959,14 +960,13 @@ void drawSpectrumDisplay() {
     }
   }
 
+  // Mark the boundary between the two central channels.
+  const int centerX = wfInnerX + SPEC_CHANNELS / 2 * colWidth;
+  display.drawFastHLine(centerX - 1, WATERFALL_Y + WATERFALL_H, 2, SSD1306_WHITE);
+
   display.setCursor(0, 56);
-  display.printf("C:%.2fM", specCenterFreq);
-
-  display.setCursor(56, 56);
-  display.printf("S:%.0fM", spanOptions[spanIdx].spanMHz);
-
-  display.setCursor(94, 56);
-  display.printf("K:%.0fk", spanOptions[spanIdx].stepkHz);
+  display.printf("C%.2f S%.0fM K%.0fk", specCenterFreq,
+                 spanOptions[spanIdx].spanMHz, spanOptions[spanIdx].stepkHz);
 
   display.display();
 }
