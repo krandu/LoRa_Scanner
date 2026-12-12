@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-5m"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-bands"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -68,13 +68,17 @@ struct SpectrumSpanOption {
   float spanMHz;
   float stepkHz;
   float rxBandwidthKHz;
-  float centerStepMHz;
   unsigned int settleUs;
+  const float* windowCentersMHz;
+  uint8_t windowCount;
 };
+constexpr float WIDE_WINDOWS_MHZ[] = {435.0f};
+constexpr float MEDIUM_WINDOWS_MHZ[] = {432.5f, 435.0f, 437.5f};
+constexpr float NARROW_WINDOWS_MHZ[] = {431.0f, 432.5f, 434.0f, 435.5f, 437.0f, 438.5f, 439.0f};
 const SpectrumSpanOption spanOptions[] = {
-  {10.0f, 250.0f, 250.0f, 1.00f, 2500},
-  { 5.0f, 125.0f, 125.0f, 0.50f, 2500},
-  { 2.0f,  50.0f,  62.5f, 0.25f, 5000} // Overlap adjacent receive passbands.
+  {10.0f, 250.0f, 250.0f, 2500, WIDE_WINDOWS_MHZ, sizeof(WIDE_WINDOWS_MHZ) / sizeof(float)},
+  { 5.0f, 125.0f, 125.0f, 2500, MEDIUM_WINDOWS_MHZ, sizeof(MEDIUM_WINDOWS_MHZ) / sizeof(float)},
+  { 2.0f,  50.0f,  62.5f, 5000, NARROW_WINDOWS_MHZ, sizeof(NARROW_WINDOWS_MHZ) / sizeof(float)}
 };
 const int SPAN_COUNT = sizeof(spanOptions) / sizeof(spanOptions[0]);
 int spanIdx = 0;
@@ -236,7 +240,7 @@ float readBatteryVoltage();
 uint32_t readRawPinMillivolts();
 int getBatteryPercent(float vbat);
 void powerOff();
-void updateSpanFreqs();
+void selectSpectrumWindow(float targetMHz, bool advance);
 void saveCalibFactor(float factor);
 void loadCalibFactor();
 
@@ -355,7 +359,7 @@ void setup() {
   batteryTick(true);   // 初始化电池读数
   loadSettings();      // 读取上次保存的模式和参数
 
-  updateSpanFreqs();
+  selectSpectrumWindow(specCenterFreq, false);
 
   if (!beginRadio()) {
     Serial.println("[ERR] LoRa Chip Init Failed!");
@@ -393,8 +397,18 @@ void saveCalibFactor(float factor) {
   Serial.printf("[NVS] Saved New Calibration Factor: %.4f\n", vbatCalFactor);
 }
 
-void updateSpanFreqs() {
-  float halfSpan = spanOptions[spanIdx].spanMHz / 2.0;
+void selectSpectrumWindow(float targetMHz, bool advance) {
+  const SpectrumSpanOption& span = spanOptions[spanIdx];
+  uint8_t nearest = 0;
+  for (uint8_t i = 1; i < span.windowCount; i++) {
+    if (fabsf(span.windowCentersMHz[i] - targetMHz) < fabsf(span.windowCentersMHz[nearest] - targetMHz)) {
+      nearest = i;
+    }
+  }
+
+  const uint8_t selected = advance ? (nearest + 1) % span.windowCount : nearest;
+  specCenterFreq = span.windowCentersMHz[selected];
+  const float halfSpan = span.spanMHz / 2.0f;
   specStartFreq = specCenterFreq - halfSpan;
   specEndFreq   = specCenterFreq + halfSpan;
 
@@ -577,13 +591,14 @@ void loop() {
   // 7. 频谱扫描模式
   else if (currentMode == MODE_SPECTRUM) {
     if (evt == SINGLE_CLICK) {
-      specCenterFreq += spanOptions[spanIdx].centerStepMHz;
-      if (specCenterFreq > 439.0) specCenterFreq = 431.0;
-      updateSpanFreqs();
-      markSettingsDirty();
+      if (spanOptions[spanIdx].windowCount > 1) {
+        selectSpectrumWindow(specCenterFreq, true);
+        markSettingsDirty();
+      }
     } else if (evt == LONG_PRESS) {
+      const float targetMHz = displayedPeakValid ? displayedPeakFreq : specCenterFreq;
       spanIdx = (spanIdx + 1) % SPAN_COUNT;
-      updateSpanFreqs();
+      selectSpectrumWindow(targetMHz, false);
       applySpectrumBandwidth();
       markSettingsDirty();
     }
