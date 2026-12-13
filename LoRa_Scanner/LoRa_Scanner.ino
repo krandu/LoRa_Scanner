@@ -50,7 +50,7 @@ esp_adc_cal_characteristics_t adc_chars;
 
 constexpr gpio_num_t PRG_BUTTON_PIN = GPIO_NUM_0;
 
-#define FW_VERSION "v4-wf-bands"   // 开机画面显示，用于确认刷入的是新固件
+#define FW_VERSION "v4-wf-v2rx"   // 开机画面显示，用于确认刷入的是新固件
 
 // ================= NVS 闪存校准参数 =================
 float vbatCalFactor = DEFAULT_VBAT_CAL_FACTOR; // 默认分压校准系数
@@ -786,7 +786,7 @@ void drawMenuDisplay() {
 
 // Log the same samples and levels used for the newest waterfall row.
 void logWaterfallFrame(const float* raw, float median,
-                       bool useFrameMedian, bool firstFrame, unsigned long scanMs) {
+                       bool useFrameMedian, bool firstFrame, unsigned long scanMs, unsigned int settleUs) {
   constexpr unsigned long LOG_INTERVAL_MS = 500;
   static unsigned long lastLogMs = 0;
   const unsigned long now = millis();
@@ -801,7 +801,7 @@ void logWaterfallFrame(const float* raw, float median,
                 "peak_dbm=%.1f peak_mhz=%.3f shown_peak_mhz=%.3f "
                 "off=%u dotted=%u solid=%u\n",
                 now, scanMs, specStartFreq, specEndFreq, spanOptions[spanIdx].stepkHz,
-                spanOptions[spanIdx].rxBandwidthKHz, spanOptions[spanIdx].settleUs,
+                spanOptions[spanIdx].rxBandwidthKHz, settleUs,
                 median, smoothedNoiseFloor, waterfallFloor, static_cast<unsigned>(useFrameMedian),
                 maxFoundRssi, rawPeakFreq, displayedPeakValid ? displayedPeakFreq : 0.0f,
                 counts[0], counts[1], counts[2]);
@@ -826,6 +826,11 @@ void runSpectrumScan() {
   const bool firstFrame = !specInit;
   float step = (specEndFreq - specStartFreq) / SPEC_CHANNELS;
   float raw[SPEC_CHANNELS];
+  unsigned int settleUs = spanOptions[spanIdx].settleUs;
+#if !defined(WIFI_LoRa_32_V3)
+  // Give the SX127x time to settle after restarting RX on the new channel.
+  settleUs = max(settleUs, 5000U);
+#endif
 
   for (int i = 0; i < SPEC_CHANNELS; i++) {
     float freq = specStartFreq + (i + 0.5f) * step;   // 取通道中心
@@ -836,11 +841,22 @@ void runSpectrumScan() {
       return;
     }
 #else
-    LoRa.setFrequency(freq * 1E6);
+    LoRa.idle();
+    LoRa.setFrequency(lroundf(freq * 1E6f));
     LoRa.receive();
 #endif
-    delayMicroseconds(spanOptions[spanIdx].settleUs); // 等待 RSSI 稳定
+    delayMicroseconds(settleUs);
+#if defined(WIFI_LoRa_32_V3)
     raw[i] = radioRssi();
+#else
+    // Use three spaced measurements so one outlier cannot dominate a bin.
+    const int first = LoRa.rssi();
+    delayMicroseconds(500);
+    const int second = LoRa.rssi();
+    delayMicroseconds(500);
+    const int third = LoRa.rssi();
+    raw[i] = max(min(first, second), min(max(first, second), third));
+#endif
   }
 
   // 1) 每通道时间平滑，抑制毛刺
@@ -932,7 +948,7 @@ void runSpectrumScan() {
     displayedPeakValid = false;   // 信号消失后 1.5s 清除
   }
 
-  logWaterfallFrame(raw, median, useFrameMedian, firstFrame, millis() - scanStartMs);
+  logWaterfallFrame(raw, median, useFrameMedian, firstFrame, millis() - scanStartMs, settleUs);
 }
 
 void drawSpectrumDisplay() {
